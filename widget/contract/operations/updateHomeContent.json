@@ -28,6 +28,17 @@
       "nullable": true,
       "minValue": 0,
       "description": "The home slider pictures, in order, each with its picture and what tapping it does. Replaces the current ones; leave it out to keep them, or pass an empty list to remove them.",
+      "dialogOptions": {
+        "showIcon": true,
+        "imgLibOptions": {
+          "showIcons": true
+        },
+        "showTitle": true,
+        "hideActionText": false,
+        "allowNoAction": true,
+        "removePurchase": false,
+        "removePushNotifications": false
+      },
       "sampleValue": [
         {
           "title": "[picture title]",

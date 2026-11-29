@@ -2,8 +2,11 @@
 const call = (operation, parameters) => new Promise((resolve, reject) =>
   contract.invoke(operation, parameters, (error, result) => (error ? reject(error) : resolve(result))));
 const reason = (error) => String((error && error.message) || error);
-// The reason a call was refused; fails the spec when the call succeeds.
-const refusal = (promise) => promise.then(() => fail('expected the call to be refused'), reason);
+// How a call was refused: its code (ContractOperationInvokeError.CODES) and its reason; fails the spec when the call succeeds.
+const refusal = (promise) => promise.then(() => { fail('expected the call to be refused'); return {}; },
+  (error) => ({ code: (error && error.code) || 'unknown', reason: reason(error) }));
+// What a refusal is expected to be: its code, and a reason naming the text given.
+const refused = (code, text) => ({ code, reason: jasmine.stringContaining(text) });
 const unique = (label) => `Post ${label} (${contract.host}) ${Date.now()}`;
 // A text unique to the run and the host, short enough for the 20-character labels.
 const short = (letter) => `${letter}${contract.host.charAt(0)}${Date.now() % 100000000}`;
@@ -29,6 +32,15 @@ contract.describe('getLabels', () => {
 
 // controlBackground only: this block runs in the control frame, where the datastore is writable.
 contract.describe('updateLabels', () => {
+  describe("the previous contract's data", () => {
+    it('changes a label, keeping the ones the previous pre specs set', async () => {
+      const done = short('D');
+      expect(await call('updateLabels', { done })).toEqual(jasmine.objectContaining({
+        done, items: 'Pre seminars', myNotes: 'Pre my notes', nextSeminarOpen: 'Pre the next seminar is open', search: 'Search'
+      }));
+    });
+  });
+
   it('changes only the labels it is given, and returns every label', async () => {
     const items = short('I');
     const open = unique('next seminar open');
@@ -59,17 +71,17 @@ contract.describe('updateLabels', () => {
     });
 
     it('a text longer than the label allows', async () => {
-      expect(await refusal(call('updateLabels', { myNotes: 'x'.repeat(21) }))).toContain('myNotes');
+      expect(await refusal(call('updateLabels', { myNotes: 'x'.repeat(21) }))).toEqual(refused('validation', 'myNotes'));
       expect((await call('getLabels', {})).myNotes).toBe(kept);
     });
 
     it('a text that is not text', async () => {
-      expect(await refusal(call('updateLabels', { myNotes: 5 }))).toContain('myNotes');
+      expect(await refusal(call('updateLabels', { myNotes: 5 }))).toEqual(refused('validation', 'myNotes'));
       expect((await call('getLabels', {})).myNotes).toBe(kept);
     });
 
     it('a call with no label in it', async () => {
-      await expectAsync(call('updateLabels', {})).toBeRejected();
+      expect((await refusal(call('updateLabels', {}))).code).toBe('validation');
       expect((await call('getLabels', {})).myNotes).toBe(kept);
     });
   });
