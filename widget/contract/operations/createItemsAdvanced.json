@@ -70,6 +70,12 @@
           "description": "The picture shown for the item in the list, as a list holding one image. Leave it out for none.",
           "minValue": 0,
           "maxValue": 1,
+          "dialogOptions": {
+            "showIcons": true,
+            "showFiles": true,
+            "showStockImages": true,
+            "showAiImages": true
+          },
           "sampleValue": [
             "[image url]"
           ]
@@ -80,6 +86,17 @@
           "required": false,
           "description": "The pictures in the item's slider, in order, each with its picture and what tapping it does. Leave it out for none.",
           "minValue": 0,
+          "dialogOptions": {
+            "showIcon": true,
+            "imgLibOptions": {
+              "showIcons": true
+            },
+            "showTitle": true,
+            "hideActionText": false,
+            "allowNoAction": true,
+            "removePurchase": false,
+            "removePushNotifications": false
+          },
           "sampleValue": [
             {
               "title": "[picture title]",
@@ -95,6 +112,17 @@
           "required": false,
           "description": "Links shown on the item, in order, each with a title, such as a website or a phone number. Leave it out for none.",
           "minValue": 0,
+          "dialogOptions": {
+            "showIcon": true,
+            "imgLibOptions": {
+              "showIcons": true
+            },
+            "showTitle": false,
+            "hideActionText": false,
+            "allowNoAction": true,
+            "removePurchase": false,
+            "removePushNotifications": false
+          },
           "sampleValue": [
             {
               "title": "Visit website",
@@ -110,6 +138,12 @@
           "description": "The item page's background picture, as a list holding one image. Leave it out for none.",
           "minValue": 0,
           "maxValue": 1,
+          "dialogOptions": {
+            "showIcons": true,
+            "showFiles": true,
+            "showStockImages": true,
+            "showAiImages": true
+          },
           "sampleValue": [
             "[image url]"
           ]

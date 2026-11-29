@@ -60,6 +60,12 @@
       "minValue": 0,
       "maxValue": 1,
       "description": "The item list's background picture, as a list holding one image. Leave it out to keep the current one, or pass an empty list to remove it.",
+      "dialogOptions": {
+        "showIcons": true,
+        "showFiles": true,
+        "showStockImages": true,
+        "showAiImages": true
+      },
       "sampleValue": [
         "[image url]"
       ]

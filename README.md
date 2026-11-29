@@ -1,6 +1,6 @@
 # seminarNotesPlugin ![](https://api.travis-ci.org/BuildFire/seminarNotesPlugin.svg)
 ##Tech Spec Doc
-
+ 
 ###Technology stack: 
 ● AngularJS
 

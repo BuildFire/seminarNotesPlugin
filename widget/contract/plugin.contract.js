@@ -21,7 +21,7 @@
  *
  * `buildfire` is resolved as a global: in the widget/control hosts it comes from the injected SDK, and on the server the headless SDK provides it. `widgetContract`, `controlContract` and `frameId` are assigned as implicit globals for the same reason — the consumer reaches them without importing this file. The widget frame (widget/contract.html) and the server dispatch to widgetContract; the control panel's frame (control/contract.html) loads this same file and dispatches to controlContract.
  *
- * Every function is Node-style: callback(error, result), invoked exactly once, never with both error and result populated. Invalid input is reported through the callback rather than thrown synchronously.
+ * Every function is Node-style: callback(error, result), invoked exactly once, never with both error and result populated. Invalid input is reported through the callback rather than thrown synchronously, and every refusal is a contractError(CODES.<code>, message): the caller gets it as a ContractOperationInvokeError carrying that code.
  *
  * Every option a function reads here must be declared in that operation's `parameters` block, or a caller cannot pass it: the MCP server refuses any param the contract does not declare.
  */
@@ -100,6 +100,30 @@ const LABELS = {
   seminarNotAvailable: { defaultValue: 'This seminar is not available at this time', maxLength: 60 }
 };
 
+// The codes a caller gets with a refusal (ContractOperationInvokeError.CODES in the SDK's buildfire.js). The literal
+// copy is for an older SDK without the class; its values never change.
+const CODES = (typeof ContractOperationInvokeError === 'function' && ContractOperationInvokeError.CODES) || {
+  NOT_FOUND: 'notFound', VALIDATION: 'validation', NOT_SUPPORTED: 'notSupported', NOT_ALLOWED: 'notAllowed',
+  UNAUTHENTICATED: 'unauthenticated', ALREADY_EXISTS: 'alreadyExists', CONFLICT: 'conflict', LIMIT_EXCEEDED: 'limitExceeded',
+  CANCELLED: 'cancelled', TIMEOUT: 'timeout', NOT_AVAILABLE: 'notAvailable', NETWORK: 'network', INTERNAL: 'internal'
+};
+
+/**
+ * A refusal, with the code the caller branches on. A ContractOperationInvokeError where the SDK has the class; on an older
+ * SDK (or a headless one without it) an Error carrying the same code, which a newer SDK on the caller's side still reads.
+ * @param {string} code - one of CODES
+ * @param {string} message - what was refused and why, naming the parameter or the text the caller passed
+ */
+const contractError = (code, message) => {
+  if (typeof ContractOperationInvokeError === 'function') return new ContractOperationInvokeError({ code, message });
+  const error = new Error(message);
+  error.code = code;
+  return error;
+};
+
+// A parameter the call cannot take.
+const validationError = (message) => contractError(CODES.VALIDATION, message);
+
 /**
  * Throw only when there is no callback to report through; every other problem goes through the callback.
  */
@@ -114,12 +138,12 @@ const requireCallback = (callback) => {
 const requireStringParams = (options, names, callback) => {
   requireCallback(callback);
   if (options === null || typeof options !== 'object') {
-    callback(new Error('options must be an object'), undefined);
+    callback(validationError('options must be an object'), undefined);
     return false;
   }
   const missing = names.find((name) => typeof options[name] !== 'string' || !options[name]);
   if (missing) {
-    callback(new Error(`Missing required parameter: ${missing}`), undefined);
+    callback(validationError(`Missing required parameter: ${missing}`), undefined);
     return false;
   }
   return true;
@@ -128,7 +152,7 @@ const requireStringParams = (options, names, callback) => {
 const requireOptionsObject = (options, callback) => {
   requireCallback(callback);
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
-    callback(new Error('options must be an object'), undefined);
+    callback(validationError('options must be an object'), undefined);
     return false;
   }
   return true;
@@ -251,9 +275,9 @@ const applyRanks = (records, callback) => {
 const resolveItem = (title, callback) => {
   searchItemsPage({ '$json.title': title }, { rank: 1 }, 0, (err, page) => {
     if (err) return callback(err, undefined);
-    if (!page.records.length) return callback(new Error(`No item titled "${title}"`), undefined);
+    if (!page.records.length) return callback(contractError(CODES.NOT_FOUND, `No item titled "${title}"`), undefined);
     if (page.total > 1 || page.records.length > 1) {
-      return callback(new Error(`${Math.max(page.total, page.records.length)} items are titled "${title}"`), undefined);
+      return callback(contractError(CODES.CONFLICT, `${Math.max(page.total, page.records.length)} items are titled "${title}"`), undefined);
     }
     callback(null, page.records[0]);
   });
@@ -267,26 +291,44 @@ const resolveItem = (title, callback) => {
 const requireItemById = (itemId, callback) => {
   buildfire.datastore.getById(itemId, ITEMS_TAG, (err, record) => {
     if (err) return callback(err, undefined);
-    if (isEmptyRecord(record)) return callback(new Error(`No item with id "${itemId}"`), undefined);
+    if (isEmptyRecord(record)) return callback(contractError(CODES.NOT_FOUND, `No item with id "${itemId}"`), undefined);
     callback(null, record);
   });
 };
 
+// The picker options each image and action param declares in plugin.contract.json (dialogOptions). Image params keep icons on:
+// they took any image text, icon class names included, before the options were declared. Slider pictures are carousel editor
+// items, whose iconUrl is the picture and whose title is shown; links are the action items list the item shows.
+const IMAGE_PICKER = { showIcons: true, showFiles: true, showStockImages: true, showAiImages: true };
+const SLIDE_PICKER = { showIcon: true, imgLibOptions: { showIcons: true }, showTitle: true, hideActionText: false, allowNoAction: true, removePurchase: false, removePushNotifications: false };
+const LINK_PICKER = { showIcon: true, imgLibOptions: { showIcons: true }, showTitle: false, hideActionText: false, allowNoAction: true, removePurchase: false, removePushNotifications: false };
+
+// an image entry that is an icon's class names (what the image library returns for an icon), not an image URL
+const isIconEntry = (entry) => typeof entry === 'string' && !!entry.trim() && !/[\/:]/.test(entry);
+
 /**
- * An image param, checked against its declared count. Image params are always arrays, even for a single image, so a bare string is refused rather than wrapped: it means the caller misread the contract.
+ * A list param as a list. These params are declared and sent as arrays, even for a single value; a single value on its own (an
+ * image URL, one action item) is still accepted as a one-item list, the older way of sending one entry.
+ */
+const asList = (value) => (Array.isArray(value) ? value : ((value === undefined || value === null || value === '') ? [] : [value]));
+
+/**
+ * An image param, checked against its declared count and its declared dialogOptions, as its picker would have offered it.
  * @param {*} value - the param as passed
- * @param {{ name: string, minValue: number, maxValue?: number }} bounds - exactly as declared
+ * @param {{ name: string, minValue: number, maxValue?: number, dialogOptions: object }} declared - exactly as declared
  * @returns {{ images?: string[], error?: string }}
  */
-const readImageList = (value, { name, minValue, maxValue }) => {
+const readImageList = (value, { name, minValue, maxValue, dialogOptions }) => {
   const range = maxValue === undefined ? `at least ${minValue}`
     : (minValue === maxValue ? `exactly ${minValue}` : (minValue === 0 ? `up to ${maxValue}` : `${minValue} to ${maxValue}`));
-  if (!Array.isArray(value)) return { error: `${name} must be a list of image URLs (${range}), even for one image` };
-  if (value.length < minValue || (maxValue !== undefined && value.length > maxValue)) {
-    return { error: `${name} must hold ${range} image${maxValue === 1 ? '' : 's'}; got ${value.length}` };
+  const list = asList(value);
+  if (list.length < minValue || (maxValue !== undefined && list.length > maxValue)) {
+    return { error: `${name} must hold ${range} image${maxValue === 1 ? '' : 's'}; got ${list.length}` };
   }
-  if (value.some((url) => typeof url !== 'string' || !url)) return { error: `${name} must contain only image URLs` };
-  return { images: value };
+  const validImage = (entry) => typeof entry === 'string' && !!entry && (isIconEntry(entry)
+    ? dialogOptions.showIcons : (dialogOptions.showFiles || dialogOptions.showStockImages || dialogOptions.showAiImages));
+  if (!list.every(validImage)) return { error: dialogOptions.showIcons ? `${name} must contain only images or icons` : `${name} must contain only image URLs` };
+  return { images: list };
 };
 
 /**
@@ -294,22 +336,27 @@ const readImageList = (value, { name, minValue, maxValue }) => {
  * @returns {{ url?: string, error?: string }}
  */
 const readSingleImage = (value, name) => {
-  const { images, error } = readImageList(value, { name, minValue: 0, maxValue: 1 });
+  const { images, error } = readImageList(value, { name, minValue: 0, maxValue: 1, dialogOptions: IMAGE_PICKER });
   if (error) return { error };
   return { url: images.length ? images[0] : '' };
 };
 
 /**
  * A list of action items, stored exactly as given. Links need a title (the content tab's addLink keeps only links with one); carousel entries need the image they show (iconUrl), the field the carousel component reads.
+ * Entries are also checked against the param's declared dialogOptions ("No Action", purchase and push notification items).
  * @returns {{ actions?: object[], error?: string }}
  */
-const readActionList = (value, name, requiredField) => {
-  if (!Array.isArray(value)) return { error: `${name} must be a list of action items` };
-  const bad = value.findIndex((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)
+const readActionList = (value, name, requiredField, dialogOptions) => {
+  const list = asList(value);
+  const bad = list.findIndex((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry)
     || (entry.action !== undefined && (typeof entry.action !== 'string' || !entry.action))
     || typeof entry[requiredField] !== 'string' || !entry[requiredField]);
   if (bad !== -1) return { error: `${name} entry ${bad} must be an action item with a ${requiredField}` };
-  return { actions: value };
+  const refused = list.find((item) => (item.action === 'noAction' && !dialogOptions.allowNoAction)
+    || (item.action === 'purchase' && dialogOptions.removePurchase)
+    || (item.action === 'sendPushNotification' && dialogOptions.removePushNotifications));
+  if (refused) return { error: `${name} does not allow a "${refused.action}" action item` };
+  return { actions: list };
 };
 
 /**
@@ -369,12 +416,12 @@ const collectItemFields = (options, isUpdate) => {
     fields[stored] = url;
   }
 
-  const lists = [['carouselImages', 'iconUrl'], ['links', 'title']];
-  for (const [name, requiredField] of lists) {
+  const lists = [['carouselImages', 'iconUrl', SLIDE_PICKER], ['links', 'title', LINK_PICKER]];
+  for (const [name, requiredField, dialogOptions] of lists) {
     const value = options[key(name)];
     if (value === undefined) continue;
     if (value === null && isUpdate) { fields[name] = []; continue; }
-    const { actions, error } = readActionList(value, key(name), requiredField);
+    const { actions, error } = readActionList(value, key(name), requiredField, dialogOptions);
     if (error) return { error };
     fields[name] = actions;
   }
@@ -479,17 +526,38 @@ const applyItemUpdate = (record, fields, callback) => {
 };
 
 /**
+ * Every note app users wrote on an item, page by page: a search returns at most 50 records a call, and the next page is told by
+ * recordCount / totalRecord.
+ */
+const findItemNotes = (itemId, callback) => {
+  const notes = [];
+  const next = (skip) => {
+    const options = { filter: { '$or': [{ '$json.itemID': { '$eq': itemId } }] }, skip, limit: PAGE_SIZE, recordCount: true };
+    buildfire.userData.search(options, NOTES_TAG, (err, response) => {
+      if (err) return callback(err, undefined);
+      const records = (Array.isArray(response) ? response : ((response && response.result) || [])).filter(Boolean);
+      const total = response && typeof response.totalRecord === 'number' ? response.totalRecord : null;
+      notes.push(...records);
+      if (records.length < PAGE_SIZE || (total !== null && notes.length >= total)) return callback(null, notes);
+      next(skip + PAGE_SIZE);
+    });
+  };
+  next(0);
+};
+
+/**
  * Delete one item, as the content tab's removeListItem does: its deep link and analytics event are unregistered, the item is deleted,
  * then the notes app users wrote on it are removed and itemDeleted is sent. Like the content tab, the note clean-up is not waited on and
- * its failures are ignored: notes belong to each app user, and the control panel cannot always reach them.
+ * its failures are ignored: notes belong to each app user, and the control panel cannot always reach them. Every note is found first,
+ * then deleted, so deleting does not shift the pages being read.
  */
 const removeItem = (record, callback) => {
   buildfire.deeplink.unregisterDeeplink(record.id, () => {});
   buildfire.analytics.unregisterEvent(`DOCUMENT_${record.id}_OPENED`);
   buildfire.datastore.delete(record.id, ITEMS_TAG, (err, result) => {
     if (err) return callback(err, undefined);
-    buildfire.userData.search({ filter: { '$or': [{ '$json.itemID': { '$eq': record.id } }] } }, NOTES_TAG, (searchErr, notes) => {
-      if (searchErr || !Array.isArray(notes)) return;
+    findItemNotes(record.id, (searchErr, notes) => {
+      if (searchErr) return;
       notes.forEach((note) => buildfire.userData.delete(note.id, NOTES_TAG, note.userToken, () => {}));
     });
     emitEvent('itemDeleted', { itemId: record.id, title: record.data.title });
@@ -507,12 +575,13 @@ const moveItem = (record, position, callback) => {
     // An order never chosen reads as manual, as the widget reads it (and as getSettings reports it).
     const sortBy = (stored.content && stored.content.sortBy) || DEFAULT_SORT;
     if (sortBy !== 'Manually') {
-      return callback(new Error(`Items can only be reordered while they are sorted manually; they are sorted by "${sortBy}"`), undefined);
+      // The stored order rules a move out, as it disables dragging in the content tab: a clash with the stored state.
+      return callback(contractError(CODES.CONFLICT, `Items can only be reordered while they are sorted manually; they are sorted by "${sortBy}"`), undefined);
     }
     loadAllItems(SORT_ORDERS.Manually, (loadErr, records) => {
       if (loadErr) return callback(loadErr, undefined);
       if (position > records.length) {
-        return callback(new Error(`position must be between 1 and ${records.length}, the number of items`), undefined);
+        return callback(validationError(`position must be between 1 and ${records.length}, the number of items`), undefined);
       }
       const from = records.findIndex((entry) => entry.id === record.id);
       const ordered = records.slice();
@@ -529,7 +598,7 @@ const moveItem = (record, position, callback) => {
 const readPosition = (options, callback) => {
   const { position } = options;
   if (typeof position !== 'number' || !Number.isInteger(position) || position < 1) {
-    callback(new Error('position must be a whole number of at least 1'), undefined);
+    callback(validationError('position must be a whole number of at least 1'), undefined);
     return false;
   }
   return true;
@@ -605,7 +674,7 @@ const shownLabels = (screen) => {
  */
 const runBatch = ({ entries, idKey, validate, apply }, callback) => {
   if (!Array.isArray(entries) || entries.length < 1 || entries.length > BATCH_LIMIT) {
-    return callback(new Error(`items must be a list of 1 to ${BATCH_LIMIT} entries`), undefined);
+    return callback(validationError(`items must be a list of 1 to ${BATCH_LIMIT} entries`), undefined);
   }
   const invalid = entries.map((entry, index) => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return `entry ${index}: must be an object`;
@@ -613,9 +682,9 @@ const runBatch = ({ entries, idKey, validate, apply }, callback) => {
     const error = validate(entry);
     return error ? `entry ${index}: ${error}` : null;
   }).filter(Boolean);
-  if (invalid.length) return callback(new Error(`Invalid entries: ${invalid.join('; ')}`), undefined);
+  if (invalid.length) return callback(validationError(`Invalid entries: ${invalid.join('; ')}`), undefined);
   if (idKey && new Set(entries.map((entry) => entry[idKey])).size !== entries.length) {
-    return callback(new Error('The same item is listed more than once'), undefined);
+    return callback(validationError('The same item is listed more than once'), undefined);
   }
 
   const records = [];
@@ -636,13 +705,17 @@ const runBatch = ({ entries, idKey, validate, apply }, callback) => {
 
   if (!idKey) return applyAll();
   const unknown = [];
+  let failure = null;
   let pending = entries.length;
   entries.forEach((entry, index) => {
     requireItemById(entry[idKey], (err, record) => {
-      if (err) unknown.push(`entry ${index}: ${err.message || err}`);
+      // An id nothing has is notFound; a store's own error is passed on as it is.
+      if (err && err.code === CODES.NOT_FOUND) unknown.push(`entry ${index}: ${err.message}`);
+      else if (err) failure = failure || err;
       else records[index] = record;
       if (--pending === 0) {
-        if (unknown.length) return callback(new Error(`Not found: ${unknown.join('; ')}`), undefined);
+        if (failure) return callback(failure, undefined);
+        if (unknown.length) return callback(contractError(CODES.NOT_FOUND, `Not found: ${unknown.join('; ')}`), undefined);
         applyAll();
       }
     });
@@ -670,14 +743,14 @@ widgetContract = {
   searchItems(options, callback) {
     requireCallback(callback);
     const opts = options || {};
-    if (typeof opts !== 'object' || Array.isArray(opts)) return callback(new Error('options must be an object'), undefined);
-    if (opts.title !== undefined && (typeof opts.title !== 'string' || !opts.title)) return callback(new Error('title must be non-empty text'), undefined);
-    if (opts.searchText !== undefined && typeof opts.searchText !== 'string') return callback(new Error('searchText must be text'), undefined);
+    if (typeof opts !== 'object' || Array.isArray(opts)) return callback(validationError('options must be an object'), undefined);
+    if (opts.title !== undefined && (typeof opts.title !== 'string' || !opts.title)) return callback(validationError('title must be non-empty text'), undefined);
+    if (opts.searchText !== undefined && typeof opts.searchText !== 'string') return callback(validationError('searchText must be text'), undefined);
     if (opts.sortBy !== undefined && !SORT_ORDERS[opts.sortBy]) {
-      return callback(new Error(`sortBy must be one of: ${Object.keys(SORT_ORDERS).join(', ')}`), undefined);
+      return callback(validationError(`sortBy must be one of: ${Object.keys(SORT_ORDERS).join(', ')}`), undefined);
     }
     const page = opts.page === undefined ? 0 : opts.page;
-    if (typeof page !== 'number' || !Number.isInteger(page) || page < 0) return callback(new Error('page must be a whole number of at least 0'), undefined);
+    if (typeof page !== 'number' || !Number.isInteger(page) || page < 0) return callback(validationError('page must be a whole number of at least 0'), undefined);
 
     const filter = {};
     if (opts.title) filter['$json.title'] = opts.title;
@@ -744,7 +817,7 @@ widgetContract = {
   createItem(options, callback) {
     if (!requireOptionsObject(options, callback)) return;
     const { fields, error } = collectItemFields(options, false);
-    if (error) return callback(new Error(error), undefined);
+    if (error) return callback(validationError(error), undefined);
     createItemRecord(fields, callback);
   },
 
@@ -770,7 +843,7 @@ widgetContract = {
   updateItem(options, callback) {
     if (!requireStringParams(options, ['title'], callback)) return;
     const { fields, error } = collectItemFields(options, true);
-    if (error) return callback(new Error(error), undefined);
+    if (error) return callback(validationError(error), undefined);
     resolveItem(options.title, (err, record) => {
       if (err) return callback(err, undefined);
       applyItemUpdate(record, fields, callback);
@@ -785,7 +858,7 @@ widgetContract = {
   updateItemAdvanced(options, callback) {
     if (!requireStringParams(options, ['itemId'], callback)) return;
     const { fields, error } = collectItemFields(options, true);
-    if (error) return callback(new Error(error), undefined);
+    if (error) return callback(validationError(error), undefined);
     requireItemById(options.itemId, (err, record) => {
       if (err) return callback(err, undefined);
       applyItemUpdate(record, fields, callback);
@@ -899,19 +972,19 @@ widgetContract = {
     if (!requireOptionsObject(options, callback)) return;
     const changes = {};
     if (options.allowSharing !== undefined) {
-      if (typeof options.allowSharing !== 'boolean') return callback(new Error('allowSharing must be true or false'), undefined);
+      if (typeof options.allowSharing !== 'boolean') return callback(validationError('allowSharing must be true or false'), undefined);
       changes.allowSharing = options.allowSharing;
     }
     if (options.seminarDelay !== undefined) {
       const option = SEMINAR_DELAY_OPTIONS.find((entry) => entry.value === options.seminarDelay);
-      if (!option) return callback(new Error(`seminarDelay must be one of: ${SEMINAR_DELAY_OPTIONS.map((entry) => entry.value).join(', ')}`), undefined);
+      if (!option) return callback(validationError(`seminarDelay must be one of: ${SEMINAR_DELAY_OPTIONS.map((entry) => entry.value).join(', ')}`), undefined);
       changes.seminarDelay = option;
     }
     if (options.lockedStyle !== undefined) {
-      if (LOCKED_STYLES.indexOf(options.lockedStyle) === -1) return callback(new Error(`lockedStyle must be one of: ${LOCKED_STYLES.join(', ')}`), undefined);
+      if (LOCKED_STYLES.indexOf(options.lockedStyle) === -1) return callback(validationError(`lockedStyle must be one of: ${LOCKED_STYLES.join(', ')}`), undefined);
       changes.lockedClass = options.lockedStyle;
     }
-    if (!Object.keys(changes).length) return callback(new Error('Pass at least one of allowSharing, seminarDelay or lockedStyle'), undefined);
+    if (!Object.keys(changes).length) return callback(validationError('Pass at least one of allowSharing, seminarDelay or lockedStyle'), undefined);
 
     changeSettings((settings) => {
       // The settings tab saves its own defaults with every change (Settings.init).
@@ -932,7 +1005,7 @@ widgetContract = {
     if (!requireOptionsObject(options, callback)) return;
     const changes = {};
     if (options.listLayout !== undefined) {
-      if (LIST_LAYOUTS.indexOf(options.listLayout) === -1) return callback(new Error(`listLayout must be one of: ${LIST_LAYOUTS.join(', ')}`), undefined);
+      if (LIST_LAYOUTS.indexOf(options.listLayout) === -1) return callback(validationError(`listLayout must be one of: ${LIST_LAYOUTS.join(', ')}`), undefined);
       changes.itemListLayout = options.listLayout;
     }
     if (options.listBackgroundImage !== undefined) {
@@ -940,11 +1013,11 @@ widgetContract = {
         changes.itemListBgImage = '';
       } else {
         const { url, error } = readSingleImage(options.listBackgroundImage, 'listBackgroundImage');
-        if (error) return callback(new Error(error), undefined);
+        if (error) return callback(validationError(error), undefined);
         changes.itemListBgImage = url;
       }
     }
-    if (!Object.keys(changes).length) return callback(new Error('Pass at least one of listLayout or listBackgroundImage'), undefined);
+    if (!Object.keys(changes).length) return callback(validationError('Pass at least one of listLayout or listBackgroundImage'), undefined);
 
     changeSettings((settings) => {
       // The design tab fills in the first layout when none is saved (DesignHome init).
@@ -965,20 +1038,20 @@ widgetContract = {
       if (options.carouselImages === null) {
         changes.carouselImages = [];
       } else {
-        const { actions, error } = readActionList(options.carouselImages, 'carouselImages', 'iconUrl');
-        if (error) return callback(new Error(error), undefined);
+        const { actions, error } = readActionList(options.carouselImages, 'carouselImages', 'iconUrl', SLIDE_PICKER);
+        if (error) return callback(validationError(error), undefined);
         changes.carouselImages = actions;
       }
     }
     if (options.description !== undefined) {
-      if (options.description !== null && typeof options.description !== 'string') return callback(new Error('description must be text'), undefined);
+      if (options.description !== null && typeof options.description !== 'string') return callback(validationError('description must be text'), undefined);
       changes.description = options.description;
     }
     if (options.sortBy !== undefined) {
-      if (!SORT_ORDERS[options.sortBy]) return callback(new Error(`sortBy must be one of: ${Object.keys(SORT_ORDERS).join(', ')}`), undefined);
+      if (!SORT_ORDERS[options.sortBy]) return callback(validationError(`sortBy must be one of: ${Object.keys(SORT_ORDERS).join(', ')}`), undefined);
       changes.sortBy = options.sortBy;
     }
-    if (!Object.keys(changes).length) return callback(new Error('Pass at least one of carouselImages, description or sortBy'), undefined);
+    if (!Object.keys(changes).length) return callback(validationError('Pass at least one of carouselImages, description or sortBy'), undefined);
 
     changeSettings((settings) => {
       // The content tab's saveData keeps its last-rank marker present on every save.
@@ -1021,13 +1094,13 @@ widgetContract = {
     for (const key of Object.keys(LABELS)) {
       const value = options[key];
       if (value === undefined) continue;
-      if (value !== null && typeof value !== 'string') return callback(new Error(`${key} must be text`), undefined);
+      if (value !== null && typeof value !== 'string') return callback(validationError(`${key} must be text`), undefined);
       if (typeof value === 'string' && value.length > LABELS[key].maxLength) {
-        return callback(new Error(`${key} must be at most ${LABELS[key].maxLength} characters`), undefined);
+        return callback(validationError(`${key} must be at most ${LABELS[key].maxLength} characters`), undefined);
       }
       changes[key] = value;
     }
-    if (!Object.keys(changes).length) return callback(new Error(`Pass at least one label: ${Object.keys(LABELS).join(', ')}`), undefined);
+    if (!Object.keys(changes).length) return callback(validationError(`Pass at least one label: ${Object.keys(LABELS).join(', ')}`), undefined);
 
     buildfire.datastore.search({ limit: 1 }, LANGUAGES_TAG, (err, records) => {
       if (err) return callback(err, undefined);
